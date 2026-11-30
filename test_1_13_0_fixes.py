@@ -234,7 +234,7 @@ def test_tool_annotations_and_output_schemas():
     tools = send_req("tools/list").responses()[0]["result"]["tools"]
     by_name = {t["name"]: t for t in tools}
     assert set(by_name) == {
-        "codex", "codex_async", "codex_reply", "codex_status", "codex_wait", "codex_cancel"
+        "codex", "codex_async", "codex_reply", "codex_status", "codex_wait", "codex_cancel", "codex_models"
     }
 
     for name, tool in by_name.items():
@@ -250,6 +250,10 @@ def test_tool_annotations_and_output_schemas():
         assert by_name[ro]["annotations"]["readOnlyHint"] is True
         assert by_name[ro]["annotations"]["destructiveHint"] is False
         assert by_name[ro]["annotations"]["openWorldHint"] is False
+    assert by_name["codex_models"]["annotations"]["readOnlyHint"] is True
+    assert by_name["codex_models"]["annotations"]["destructiveHint"] is False
+    assert by_name["codex_models"]["annotations"]["idempotentHint"] is True
+    assert by_name["codex_models"]["annotations"]["openWorldHint"] is True
     for mut in ("codex", "codex_async", "codex_reply"):
         assert by_name[mut]["annotations"]["readOnlyHint"] is False
         assert by_name[mut]["annotations"]["openWorldHint"] is True
@@ -1172,7 +1176,9 @@ def test_stdio_server_end_to_end_protocol_lines():
     assert frames[1]["result"]["protocolVersion"] == "2025-11-25"
     assert frames[2]["result"] == {}
     assert frames[3]["result"]["resultType"] == "complete"
-    assert len(frames[3]["result"]["tools"]) == 6
+    assert {t["name"] for t in frames[3]["result"]["tools"]} == {
+        "codex", "codex_async", "codex_reply", "codex_status", "codex_wait", "codex_cancel", "codex_models"
+    }
     assert frames[4]["error"]["code"] == -32022
 
 
@@ -2200,6 +2206,238 @@ def test_sigchld_handler_does_not_resurrect_popped_pid_and_vanished_meta_not_fou
     finally:
         Path.read_text = real_read_text
         meta_file.unlink(missing_ok=True)
+
+
+def test_codex_models_tool_resource_and_debug_fallback():
+    tools_by_name = {t["name"]: t for t in m.TOOLS}
+    assert "codex_models" in tools_by_name
+    assert tools_by_name["codex_models"]["annotations"]["readOnlyHint"] is True
+
+    # 1. Fake codex app-server with notifications + 2-page pagination + mcp_servers.* filter check
+    fake_app_server = make_fake_codex_script(
+        "fake_codex_app_server.py",
+        """
+import json, sys
+
+argv = sys.argv[1:]
+assert argv[0] == "app-server", f"unexpected subcommand: {argv}"
+assert all("mcp_servers" not in a for a in argv), f"unexpected mcp_servers arg: {argv}"
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({"id": rid, "result": {"userAgent": "fake/1.0"}}), flush=True)
+        print(json.dumps({"method": "configWarning", "params": {"summary": "ignore me"}}), flush=True)
+    elif method == "initialized":
+        continue
+    elif method == "model/list":
+        params = msg.get("params") or {}
+        inc_hidden = bool(params.get("includeHidden"))
+        cursor = params.get("cursor")
+        if cursor is None:
+            data = [
+                {
+                    "id": "gpt-6.2-astra",
+                    "model": "gpt-6.2-astra",
+                    "displayName": "GPT-6.2-Astra",
+                    "description": "Primary reasoning model",
+                    "hidden": False,
+                    "isDefault": True,
+                    "defaultReasoningEffort": "low",
+                    "supportedReasoningEfforts": [
+                        {"reasoningEffort": "low"},
+                        {"reasoningEffort": "xhigh"},
+                        {"reasoningEffort": "ultra"},
+                    ],
+                },
+            ]
+            print(json.dumps({"id": rid, "result": {"data": data, "nextCursor": "page2"}}), flush=True)
+        elif cursor == "page2":
+            data = [
+                {
+                    "id": "gpt-6.1-terra",
+                    "model": "gpt-6.1-terra",
+                    "displayName": "GPT-6.1 Terra",
+                    "hidden": False,
+                    "defaultReasoningEffort": "low",
+                    "supportedReasoningEfforts": [{"reasoningEffort": "high"}],
+                },
+            ]
+            if inc_hidden:
+                data.append({
+                    "id": "gpt-reserve",
+                    "model": "gpt-reserve",
+                    "displayName": "GPT-Reserve",
+                    "hidden": True,
+                    "defaultReasoningEffort": "medium",
+                    "supportedReasoningEfforts": [{"reasoningEffort": "medium"}],
+                })
+            print(json.dumps({"id": rid, "result": {"data": data, "nextCursor": None}}), flush=True)
+""",
+    )
+
+    # 2. Fake codex where app-server returns a provider/policy RPC error (must NOT fall back)
+    fake_rpc_err = make_fake_codex_script(
+        "fake_codex_app_server_rpc_err.py",
+        """
+import json, sys
+
+if sys.argv[1:3] == ["debug", "models"]:
+    print(json.dumps({"models": [{"slug": "should-not-use", "visibility": "list"}]}))
+    sys.exit(0)
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if msg.get("method") == "initialize":
+        print(json.dumps({"id": msg["id"], "result": {}}), flush=True)
+    elif msg.get("method") == "model/list":
+        print(json.dumps({"id": msg["id"], "error": {"code": -32000, "message": "provider auth failed"}}), flush=True)
+        break
+""",
+    )
+
+    # 3. Fake codex where app-server fails to launch -> falls back to `codex debug models`
+    #    and excludes BOTH visibility=="hide" and visibility=="none" by default.
+    fake_debug_fallback = make_fake_codex_script(
+        "fake_codex_debug_fallback.py",
+        """
+import json, sys
+
+if sys.argv[1] == "app-server":
+    sys.stderr.write("app-server unsupported\\n")
+    sys.exit(2)
+assert sys.argv[1:3] == ["debug", "models"], f"unexpected fallback argv: {sys.argv[1:]}"
+print(json.dumps({
+    "models": [
+        {
+            "slug": "gpt-6.1-terra",
+            "display_name": "GPT-6.1 Terra",
+            "visibility": "list",
+            "default_reasoning_level": "low",
+            "supported_reasoning_levels": [{"effort": "low"}, {"effort": "ultra"}],
+        },
+        {
+            "slug": "codex-auto-review",
+            "display_name": "Codex Auto Review",
+            "visibility": "hide",
+        },
+        {
+            "slug": "gpt-internal-none",
+            "display_name": "GPT Internal None",
+            "visibility": "none",
+        },
+    ]
+}))
+""",
+    )
+
+    fake_both_fail = make_fake_codex_script(
+        "fake_codex_both_fail.py",
+        "import sys; sys.stderr.write('codex broken\\n'); sys.exit(2)\n",
+    )
+
+    old_cfg = dict(m.SERVER_CONFIG)
+    m.SERVER_CONFIG.clear()
+    m.SERVER_CONFIG["model"] = '"gpt-6.2-astra"'
+    m.SERVER_CONFIG["mcp_servers.nested.command"] = '"echo"'
+    try:
+        with with_fake_codex(fake_app_server):
+            # Validation errors (string and explicit null) -> -32602
+            for bad_val in ("yes", None, 1):
+                err = send_req(
+                    "tools/call",
+                    {"name": "codex_models", "arguments": {"include_hidden": bad_val}},
+                ).responses()[0]["error"]
+                assert err["code"] == -32602, f"expected -32602 for include_hidden={bad_val!r}"
+
+            # Visible only
+            res = send_req(
+                "tools/call",
+                {"name": "codex_models", "arguments": {}},
+            ).responses()[0]["result"]
+            assert res["isError"] is False
+            validate_against_schema(
+                res["structuredContent"], tools_by_name["codex_models"]["outputSchema"]
+            )
+            ids = [x["id"] for x in res["structuredContent"]["models"]]
+            assert ids == ["gpt-6.2-astra", "gpt-6.1-terra"], f"unexpected ids: {ids}"
+            assert res["structuredContent"]["source"] == "app-server"
+            assert res["structuredContent"]["default_model"] == "gpt-6.2-astra"
+            assert "gpt-6.1-terra" in res["content"][0]["text"]
+
+            # Include hidden
+            res_h = send_req(
+                "tools/call",
+                {"name": "codex_models", "arguments": {"include_hidden": True}},
+            ).responses()[0]["result"]
+            assert [x["id"] for x in res_h["structuredContent"]["models"]] == [
+                "gpt-6.2-astra",
+                "gpt-6.1-terra",
+                "gpt-reserve",
+            ]
+            assert any(
+                "gpt-reserve" in ln and "hidden" in ln
+                for ln in res_h["content"][0]["text"].splitlines()
+            )
+
+            # Resource read
+            rres = send_req(
+                "resources/read", {"uri": "codex-swarm:///models"}
+            ).responses()[0]["result"]
+            rpayload = json.loads(rres["contents"][0]["text"])
+            assert [x["id"] for x in rpayload["models"]] == ["gpt-6.2-astra", "gpt-6.1-terra"]
+
+        # Provider/policy RPC error is preserved (no fallback to debug models)
+        with with_fake_codex(fake_rpc_err):
+            rpc_res = send_req(
+                "tools/call", {"name": "codex_models", "arguments": {}}
+            ).responses()[0]["result"]
+            assert rpc_res["isError"] is True
+            assert "provider auth failed" in rpc_res["structuredContent"]["error"]
+
+        # Fallback to `codex debug models` excludes both "hide" and "none" by default
+        with with_fake_codex(fake_debug_fallback):
+            fb = send_req(
+                "tools/call", {"name": "codex_models", "arguments": {}}
+            ).responses()[0]["result"]
+            assert fb["isError"] is False
+            validate_against_schema(
+                fb["structuredContent"], tools_by_name["codex_models"]["outputSchema"]
+            )
+            assert fb["structuredContent"]["source"] == "debug-models"
+            assert "not account-gated" in fb["structuredContent"]["warning"]
+            assert [x["id"] for x in fb["structuredContent"]["models"]] == ["gpt-6.1-terra"]
+            assert fb["structuredContent"]["models"][0]["supported_efforts"] == ["low", "ultra"]
+
+            fb_all = send_req(
+                "tools/call", {"name": "codex_models", "arguments": {"include_hidden": True}}
+            ).responses()[0]["result"]
+            assert [x["id"] for x in fb_all["structuredContent"]["models"]] == [
+                "gpt-6.1-terra",
+                "codex-auto-review",
+                "gpt-internal-none",
+            ]
+
+        # Both app-server and debug models fail -> tool isError True, resource read -32603
+        with with_fake_codex(fake_both_fail):
+            both_fail = send_req(
+                "tools/call", {"name": "codex_models", "arguments": {}}
+            ).responses()[0]["result"]
+            assert both_fail["isError"] is True
+            assert both_fail["structuredContent"]["models"] == []
+            assert "app-server" in both_fail["structuredContent"]["error"]
+
+            res_err = send_req(
+                "resources/read", {"uri": "codex-swarm:///models"}
+            ).responses()[0]["error"]
+            assert res_err["code"] == -32603
+    finally:
+        m.SERVER_CONFIG.clear()
+        m.SERVER_CONFIG.update(old_cfg)
 
 
 def _run_all():

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "codex-mcp-swarm"
-version = "1.14.0"
+version = "1.15.0"
 description = "Parallel Codex MCP server with live task monitoring, batch wait, and full flag parity"
 readme = "README.md"
 license = {text = "MIT"}
@@ -20,7 +20,7 @@ classifiers = [
     "Topic :: Software Development :: Libraries",
 ]
 dependencies = [
-    "mcp-swarm-core>=0.1.0,<0.2",
+    "mcp-swarm-core>=0.2.0,<0.3",
 ]
 
 [project.urls]

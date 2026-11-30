@@ -30,6 +30,7 @@ The official `codex mcp-server` processes requests sequentially. If your MCP cli
 | `codex_status` | Live view: tools called, last command, current thinking, warnings, and terminal failure cause |
 | `codex_wait` | Block until multiple tasks complete and return results or structured failure details |
 | `codex_cancel` | Kill a running async task and its child process tree (preserves worktree for inspection); if it already completed or failed, preserve and report that outcome |
+| `codex_models` | List available Codex model slugs, display names, and supported reasoning effort levels (live via `codex app-server`, falling back to `codex debug models` if unavailable) |
 
 ## Installation
 
@@ -220,6 +221,7 @@ The server exposes read-only resources for discoverability:
 |-----|-------------|
 | `codex-swarm:///server-info` | Version, capabilities, directories, config |
 | `codex-swarm:///config` | Current server-level defaults and flags |
+| `codex-swarm:///models` | Available Codex model slugs and supported reasoning effort levels |
 | `codex-swarm:///tasks` | All known tasks and their current state; failed entries include model, cause, category, and retryability |
 
 ## Environment variables

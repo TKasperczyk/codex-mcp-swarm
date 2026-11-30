@@ -55,7 +55,7 @@ except ImportError as _exc:
         "'pip install codex-mcp-swarm' or run via 'uvx codex-mcp-swarm'."
     ) from _exc
 
-__version__ = "1.14.0"
+__version__ = "1.15.0"
 
 _IS_WINDOWS = _core.IS_WINDOWS
 _DEFAULT_TMP = _core.DEFAULT_TMP
@@ -967,6 +967,288 @@ def _validate_codex_params(
     return None
 
 
+def _validate_codex_models_params(args: Dict[str, Any]) -> Optional[str]:
+    if "include_hidden" in args and not isinstance(args["include_hidden"], bool):
+        return "include_hidden must be a boolean"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Model discovery (`codex app-server` model/list with `codex debug models` fallback)
+# ---------------------------------------------------------------------------
+_MODELS_PROBE_TIMEOUT = 15.0
+_MODELS_MAX_PAGES = 20
+
+
+class _CodexAppServerRpcError(RuntimeError):
+    """JSON-RPC error returned by a live `codex app-server` (auth/provider/policy)."""
+
+    def __init__(self, message: str, *, code: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _server_config_cli_overrides() -> List[str]:
+    overrides: List[str] = []
+    for key, value in SERVER_CONFIG.items():
+        if key == "mcp_servers" or key.startswith("mcp_servers."):
+            continue
+        overrides.extend(["-c", f"{key}={value}"])
+    return overrides
+
+
+def _normalize_codex_app_model(raw: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return None
+    slug = raw.get("model") or raw.get("id")
+    if not isinstance(slug, str) or not slug.strip():
+        return None
+    efforts: List[str] = []
+    for item in raw.get("supportedReasoningEfforts") or []:
+        if isinstance(item, dict):
+            eff = item.get("reasoningEffort")
+            if isinstance(eff, str) and eff.strip() and eff.strip() not in efforts:
+                efforts.append(eff.strip())
+    return _clean_none({
+        "id": slug.strip(),
+        "display_name": (
+            raw["displayName"].strip()
+            if isinstance(raw.get("displayName"), str) and raw["displayName"].strip()
+            else None
+        ),
+        "description": (
+            raw["description"].strip()
+            if isinstance(raw.get("description"), str) and raw["description"].strip()
+            else None
+        ),
+        "default_effort": (
+            raw["defaultReasoningEffort"].strip()
+            if isinstance(raw.get("defaultReasoningEffort"), str)
+            and raw["defaultReasoningEffort"].strip()
+            else None
+        ),
+        "supported_efforts": efforts or None,
+        "is_default": True if raw.get("isDefault") is True else None,
+        "hidden": True if raw.get("hidden") is True else None,
+    })
+
+
+def _normalize_codex_debug_model(raw: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return None
+    slug = raw.get("slug") or raw.get("id")
+    if not isinstance(slug, str) or not slug.strip():
+        return None
+    efforts: List[str] = []
+    for item in raw.get("supported_reasoning_levels") or []:
+        if isinstance(item, dict):
+            eff = item.get("effort")
+            if isinstance(eff, str) and eff.strip() and eff.strip() not in efforts:
+                efforts.append(eff.strip())
+    visibility = raw.get("visibility")
+    # Codex treats only visibility == "list" as picker-visible ("hide" and "none" are excluded).
+    hidden = (visibility != "list") if visibility is not None else False
+    return _clean_none({
+        "id": slug.strip(),
+        "display_name": (
+            raw["display_name"].strip()
+            if isinstance(raw.get("display_name"), str) and raw["display_name"].strip()
+            else None
+        ),
+        "description": (
+            raw["description"].strip()
+            if isinstance(raw.get("description"), str) and raw["description"].strip()
+            else None
+        ),
+        "default_effort": (
+            raw["default_reasoning_level"].strip()
+            if isinstance(raw.get("default_reasoning_level"), str)
+            and raw["default_reasoning_level"].strip()
+            else None
+        ),
+        "supported_efforts": efforts or None,
+        "hidden": True if hidden else None,
+    })
+
+
+def _list_codex_models_via_app_server(
+    include_hidden: bool = False,
+    timeout: float = _MODELS_PROBE_TIMEOUT,
+) -> List[Dict[str, Any]]:
+    cmd: List[str] = ["codex", "app-server"] + _server_config_cli_overrides()
+
+    def _exchange(
+        stdin: Any, stdout: Any
+    ) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str], Optional[int]]:
+        def _send(msg: Dict[str, Any]) -> None:
+            stdin.write(json.dumps(msg, ensure_ascii=True) + "\n")
+            stdin.flush()
+
+        def _read_response(
+            target_id: int,
+        ) -> Tuple[Optional[Dict[str, Any]], Optional[str], Optional[int]]:
+            while True:
+                line = stdout.readline()
+                if not line:
+                    return None, "codex app-server exited before responding", None
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(msg, dict) or msg.get("id") != target_id:
+                    continue
+                if "error" in msg and msg["error"] is not None:
+                    raw_err = msg["error"]
+                    err_code = (
+                        raw_err.get("code")
+                        if isinstance(raw_err, dict) and isinstance(raw_err.get("code"), int)
+                        else None
+                    )
+                    err = _error_message(raw_err) or str(raw_err)
+                    return None, f"codex app-server error: {err}", err_code
+                return msg, None, None
+
+        _send({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"clientInfo": {"name": "codex-mcp-swarm", "version": __version__}},
+        })
+        init_resp, err, err_code = _read_response(1)
+        if err or init_resp is None:
+            return None, err or "codex app-server initialize failed", err_code
+
+        _send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+
+        models: List[Dict[str, Any]] = []
+        seen_ids = set()
+        seen_cursors = set()
+        cursor: Optional[str] = None
+        req_id = 2
+
+        for _ in range(_MODELS_MAX_PAGES):
+            req_params: Dict[str, Any] = {
+                "includeHidden": bool(include_hidden),
+                "limit": 100,
+            }
+            if cursor:
+                req_params["cursor"] = cursor
+            _send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "model/list",
+                "params": req_params,
+            })
+            resp, err, err_code = _read_response(req_id)
+            if err or resp is None:
+                return None, err or "codex app-server model/list failed", err_code
+            result = resp.get("result")
+            if not isinstance(result, dict):
+                return None, "codex app-server model/list returned unexpected result", None
+            for raw_item in result.get("data") or []:
+                norm = _normalize_codex_app_model(raw_item)
+                if norm and norm["id"] not in seen_ids:
+                    if norm.get("hidden") and not include_hidden:
+                        continue
+                    seen_ids.add(norm["id"])
+                    models.append(norm)
+            next_cursor = result.get("nextCursor")
+            if (
+                not isinstance(next_cursor, str)
+                or not next_cursor
+                or next_cursor in seen_cursors
+            ):
+                break
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+            req_id += 1
+
+        return models, None, None
+
+    (models, err_msg, err_code), stderr_text = _HOOKS.run_jsonl_exchange(
+        _exec_argv(cmd),
+        _exchange,
+        timeout=timeout,
+    )
+    if err_msg is not None or models is None:
+        detail = f" (stderr: {stderr_text[-300:]})" if stderr_text else ""
+        full_msg = f"{err_msg or 'model/list failed'}{detail}"
+        if err_code is not None:
+            raise _CodexAppServerRpcError(full_msg, code=err_code)
+        raise RuntimeError(full_msg)
+    return models
+
+
+def _list_codex_models_via_debug(
+    include_hidden: bool = False,
+    timeout: float = _MODELS_PROBE_TIMEOUT,
+) -> List[Dict[str, Any]]:
+    cmd: List[str] = ["codex", "debug", "models"] + _server_config_cli_overrides()
+    rc, stdout, stderr = _HOOKS.run_cli_capture(_exec_argv(cmd), timeout=timeout)
+    if rc != 0:
+        detail = (stderr or stdout or "").strip()[-300:]
+        suffix = f": {detail}" if detail else ""
+        raise RuntimeError(f"codex debug models exited with code {rc}{suffix}")
+    try:
+        data = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"codex debug models returned invalid JSON: {exc}") from exc
+    raw_models = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(raw_models, list):
+        raise RuntimeError("codex debug models returned unexpected schema")
+    models: List[Dict[str, Any]] = []
+    seen_ids = set()
+    for raw_item in raw_models:
+        norm = _normalize_codex_debug_model(raw_item)
+        if not norm or norm["id"] in seen_ids:
+            continue
+        if norm.get("hidden") and not include_hidden:
+            continue
+        seen_ids.add(norm["id"])
+        models.append(norm)
+    return models
+
+
+def _list_codex_models(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    include_hidden = bool((params or {}).get("include_hidden"))
+    default_model = _resolve_model({})
+    try:
+        models = _list_codex_models_via_app_server(include_hidden=include_hidden)
+        return _clean_none({
+            "models": models,
+            "default_model": default_model,
+            "source": "app-server",
+        })
+    except _CodexAppServerRpcError as rpc_exc:
+        # Preserve provider/auth/policy RPC errors; only fall back if model/list itself is unsupported (-32601).
+        if rpc_exc.code != -32601 or _HOOKS.is_probe_cancelled():
+            raise
+        live_exc: Exception = rpc_exc
+    except Exception as exc:
+        if _HOOKS.is_probe_cancelled():
+            raise
+        live_exc = exc
+
+    try:
+        models = _list_codex_models_via_debug(include_hidden=include_hidden)
+        return _clean_none({
+            "models": models,
+            "default_model": default_model,
+            "source": "debug-models",
+            "warning": (
+                f"Live codex app-server query failed ({live_exc}); "
+                "returned raw CLI catalog from `codex debug models` (not account-gated)."
+            ),
+        })
+    except Exception as debug_exc:
+        raise RuntimeError(
+            f"codex app-server failed ({live_exc}) and `codex debug models` fallback failed ({debug_exc})"
+        ) from live_exc
+
+
 # ---------------------------------------------------------------------------
 # Server instructions, Tool definitions & Resources
 # ---------------------------------------------------------------------------
@@ -1041,7 +1323,10 @@ _CODEX_PROPERTIES = {
     },
     "model": {
         "type": "string",
-        "description": "Optional override for the model name (e.g. 'gpt-6.2-astra').",
+        "description": (
+            "Optional override for the model name (e.g. 'gpt-6.2-astra'). "
+            "Call codex_models to discover exact available slugs and supported reasoning efforts."
+        ),
     },
     "profile": {
         "type": "string",
@@ -1073,6 +1358,7 @@ _CODEX_REPLY_OUTPUT_SCHEMA = _core.make_reply_output_schema("thread_id")
 _CODEX_STATUS_OUTPUT_SCHEMA = _core.make_status_output_schema("thread_id")
 _CODEX_WAIT_OUTPUT_SCHEMA = _core.make_wait_output_schema("thread_id")
 _CODEX_CANCEL_OUTPUT_SCHEMA = _core.make_cancel_output_schema()
+_CODEX_MODELS_OUTPUT_SCHEMA = _core.make_models_output_schema()
 
 TOOLS = [
     {
@@ -1256,6 +1542,32 @@ TOOLS = [
             "openWorldHint": False,
         },
     },
+    {
+        "name": "codex_models",
+        "description": (
+            "List available Codex model slugs, display names, and supported "
+            "reasoning effort levels (queried live from `codex app-server`, "
+            "falling back to `codex debug models` if unavailable). Use this "
+            "before passing a `model` override to codex / codex_async / codex_reply."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_hidden": {
+                    "type": "boolean",
+                    "description": "Include hidden/internal models (default: false).",
+                },
+            },
+        },
+        "outputSchema": _CODEX_MODELS_OUTPUT_SCHEMA,
+        "annotations": {
+            "title": "List Available Codex Models",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
+    },
 ]
 
 RESOURCES = [
@@ -1269,6 +1581,12 @@ RESOURCES = [
         "uri": "codex-swarm:///config",
         "name": "Server Config",
         "description": "Current server-level defaults and flags.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "codex-swarm:///models",
+        "name": "Available Models",
+        "description": "Available Codex model slugs and supported reasoning effort levels.",
         "mimeType": "application/json",
     },
     {
@@ -1307,6 +1625,14 @@ class CodexBackend(_core.SwarmBackend):
         self, args: Dict[str, Any], *, is_reply: bool = False
     ) -> Optional[str]:
         return _validate_codex_params(args, is_reply=is_reply)
+
+    def validate_models_params(self, args: Dict[str, Any]) -> Optional[str]:
+        return _validate_codex_models_params(args)
+
+    def list_models(
+        self, params: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        return _list_codex_models(params)
 
     def build_command(self, params: Dict[str, Any]) -> Tuple[List[str], Optional[str]]:
         return _build_command(params)
